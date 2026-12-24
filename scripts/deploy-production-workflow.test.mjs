@@ -1,4 +1,4 @@
-// source-pin-contract: production deploy workflow policy (deploy-production.yml, publish-container.yml, deploy/swarm-release.sh): tag-only trigger, attested digest, LAN runner, audited migrate-first release script, version-gated completion
+// source-pin-contract: production deploy workflow policy (deploy-production.yml, publish-container.yml, deploy/swarm-release.sh, deploy/ha): tag-only trigger, attested digest, no cluster credentials, bootstrap first, proven version
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -8,9 +8,9 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 /**
- * Production deploy contract. The swarm release must run on the LAN runner,
- * only for attested release tags, migrate-first through the audited release
- * script, and prove the new version serves before the job goes green. Each
+ * Production deploy contract. A release must come from an attested release tag,
+ * carry one exact digest for bootstrap, web and worker, need no cluster
+ * credentials, and prove the new version serves before the job goes green. Each
  * assertion pins a property whose loss would deploy silently wrong.
  */
 const deployWorkflow = readFileSync(
@@ -61,35 +61,36 @@ test("a release tag deploys its own attested digest and nothing else deploys", (
   assert.match(deployJob, /secrets: inherit/);
 });
 
-test("the deploy runs on the LAN runner under the production environment, one at a time", () => {
+test("the deploy holds no cluster credentials and runs one at a time under the production environment", () => {
   assert.match(
     deployWorkflow,
-    /runs-on: \[self-hosted, dokploy\]/,
-    "GitHub-hosted runners cannot reach the swarm manager",
+    /runs-on: ubuntu-latest/,
+    "the cluster pulls; nothing reaches into it",
+  );
+  assert.doesNotMatch(
+    deployWorkflow,
+    /self-hosted|ssh|KUBECONFIG|secrets\.(?!GITHUB_TOKEN)/,
+    "a release needs no credential beyond the registry token of this run",
   );
   assert.match(
     deployWorkflow,
     /environment:\n\s+name: production/,
-    "secrets and the tag policy live on the production environment",
+    "the tag policy lives on the production environment",
   );
   assert.match(
     deployWorkflow,
     /concurrency:\n\s+group: production-deploy\n\s+cancel-in-progress: false/,
-    "releases serialize; a later tag must never cancel a pin swap mid-flight",
+    "releases serialize; a later tag must never cancel one mid-flight",
   );
   assert.match(
     deployWorkflow,
-    /permissions:\n\s+contents: read\n/,
-    "the deploy job needs no write token",
+    /permissions:\n\s+contents: read\n\s+packages: write\n/,
+    "the deploy job writes the release package and nothing else",
   );
-  assert.doesNotMatch(
-    deployWorkflow,
-    /pull_request/,
-    "fork-triggered events must never reach the self-hosted runner",
-  );
+  assert.doesNotMatch(deployWorkflow, /pull_request/, "fork-triggered events must never release");
 });
 
-test("inputs are validated before anything touches the manager", () => {
+test("inputs are validated before anything is published", () => {
   const validate = namedStep(deployWorkflow, "Validate release inputs");
   assert.match(validate, /\^sha256:\[0-9a-f\]\{64\}\$/, "only an immutable digest may be released");
   assert.match(
@@ -98,42 +99,45 @@ test("inputs are validated before anything touches the manager", () => {
     "the expected version must be a release version",
   );
   const validateAt = deployWorkflow.indexOf("- name: Validate release inputs");
-  const releaseAt = deployWorkflow.indexOf("- name: Release the digest");
+  const releaseAt = deployWorkflow.indexOf("- name: Publish the release");
   assert.ok(
     validateAt > -1 && releaseAt > -1 && validateAt < releaseAt,
     "validation precedes the release",
   );
 });
 
-test("the release goes through the audited migrate-first script over a pinned host key", () => {
+test("one attested digest reaches bootstrap, web and worker", () => {
+  const verify = namedStep(deployWorkflow, "Verify the digest's provenance");
+  assert.match(verify, /gh attestation verify "oci:\/\/\$IMAGE_NAME@\$DIGEST"/);
   const release = namedStep(
     deployWorkflow,
-    "Release the digest (migrate first, then swap both pins)",
+    "Publish the release (bootstrap, web and worker share one digest)",
+  );
+  assert.ok(
+    deployWorkflow.indexOf("gh attestation verify") < deployWorkflow.indexOf("flux push artifact"),
+    "provenance is proven before the release is published",
   );
   assert.match(
     release,
-    /< deploy\/swarm-release\.sh/,
-    "the runner must execute the repository's release script, not an inline copy",
+    /for overlay in bootstrap runtime/,
+    "both overlays are rendered and checked",
   );
-  assert.match(release, /"bash -s -- '\$DIGEST'"/, "the digest is the script's only argument");
+  assert.match(release, /still carries the placeholder image/);
   assert.match(
     release,
-    /StrictHostKeyChecking=yes/,
-    "an unknown host key must abort, never be accepted",
+    /flux push artifact "oci:\/\/\$IMAGE_NAME-deploy:\$\{EXPECTED_VERSION#v\}"/,
   );
-  assert.match(
-    release,
-    /UserKnownHostsFile="\$RUNNER_TEMP\/deploy-ssh\/known_hosts"/,
-    "the host key comes from the pinned environment value",
+  const image = readFileSync(
+    new URL("../deploy/ha/image/kustomization.yaml", import.meta.url),
+    "utf8",
   );
-  assert.match(release, /BatchMode=yes/, "the job must never wait on an interactive prompt");
-  assert.doesNotMatch(deployWorkflow, /StrictHostKeyChecking=no|accept-new/);
-  const install = namedStep(deployWorkflow, "Install the deploy key");
-  assert.match(install, /umask 077/, "the private key file must never be group/world readable");
-  assert.match(install, /secrets\.PRODUCTION_DEPLOY_SSH_KEY/);
-  assert.match(install, /vars\.PRODUCTION_SSH_KNOWN_HOSTS/);
-  const cleanup = namedStep(deployWorkflow, "Remove the deploy key");
-  assert.match(cleanup, /if: always\(\)/, "the key is removed even when the release fails");
+  const zero = `sha256:${"0".repeat(64)}`;
+  assert.equal(
+    occurrenceCount(image, "newName: example.invalid/openbooks"),
+    1,
+    "the workflow replaces this line",
+  );
+  assert.equal(occurrenceCount(image, `digest: ${zero}`), 1, "the workflow replaces this line");
 });
 
 test("the job only goes green once production serves the expected version", () => {
@@ -144,10 +148,10 @@ test("the job only goes green once production serves the expected version", () =
   assert.match(wait, /exit 1/, "a timeout fails the job instead of reporting success");
   assert.match(
     wait,
-    /openbooks-deploy-backup-/,
-    "a failed swap must point the operator at the rollback backup",
+    /pre-release dump/,
+    "a failed release must point the operator at the rollback dump",
   );
-  const releaseAt = deployWorkflow.indexOf("- name: Release the digest");
+  const releaseAt = deployWorkflow.indexOf("- name: Publish the release");
   const waitAt = deployWorkflow.indexOf("- name: Wait for the new version to serve");
   assert.ok(releaseAt < waitAt, "verification follows the release");
   assert.match(wait, /include=worker/, "a live web process cannot hide a stopped worker");

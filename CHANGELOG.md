@@ -11,6 +11,9 @@ changes; each release documents required operator action.
   forward migrations above it, which are numbered again from `0001`. The
   retired migration identities and their digests remain recorded in
   `schema/migrations/baseline.json`.
+- Release to Kubernetes: a version tag publishes `openbooks-deploy:<version>`,
+  the `deploy/ha` files with the attested digest, and the cluster applies it.
+  The release workflow no longer connects to the server.
 - Upgrade to drizzle-orm 1.0.0-rc.5. Query parameters are no longer included
   in database error messages.
 

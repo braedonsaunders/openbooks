@@ -1,21 +1,21 @@
 name: Deploy production
 
-# Releases an attested image digest to the production swarm. Runs ONLY on the
-# self-hosted runner that lives on the LAN with the swarm manager: the release
-# procedure (deploy/swarm-release.sh) needs the manager's Docker socket and
-# the Dokploy database, neither of which is reachable from GitHub-hosted
-# runners. The runner connects over ssh with a dedicated, forced-options key
-# held as an environment secret; the `production` environment's deployment
-# policy restricts that secret to `v*` release tags.
+# Releases an attested image digest to the production Kubernetes cluster.
+#
+# The release is one versioned artifact, ghcr.io/<owner>/openbooks-deploy:<version>:
+# the files in deploy/ha with this exact digest filled in. The cluster (Flux)
+# watches for new versions and applies them itself: first the bootstrap Job,
+# then, only if it succeeded, web and worker. So this workflow holds no cluster
+# credentials and runs on a GitHub-hosted runner. The `production`
+# environment's deployment policy admits only `v*` release tags.
 #
 # Two entry points, one job:
 #   - workflow_call from publish-container.yml after a successful, attested
-#     publish of a release tag (the normal path — a tag push deploys itself);
-#   - workflow_dispatch from a release tag ref for a re-deploy or a rollback
-#     to an earlier attested digest.
+#     publish of a release tag (the normal path: a tag push deploys itself);
+#   - workflow_dispatch from a release tag ref to publish that release again.
+# To go back to an earlier release, pin its version in the cluster repository.
 #
-# Migrations run first from the exact digest, then both service pins swap;
-# the job then waits for the health endpoint to report the expected version.
+# The job then waits for the health endpoint to report the expected version.
 
 on:
   workflow_call:
@@ -41,6 +41,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 # One release at a time; a second tag waits instead of racing the pin swap.
 concurrency:
@@ -49,17 +50,16 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, dokploy]
+    runs-on: ubuntu-latest
     environment:
       name: production
       url: ${{ vars.PRODUCTION_HEALTH_URL }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       DIGEST: ${{ inputs.digest }}
       EXPECTED_VERSION: ${{ inputs.expected_version }}
-      SSH_HOST: ${{ vars.PRODUCTION_SSH_HOST }}
-      SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
       HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+      IMAGE_NAME: ghcr.io/${{ github.repository }}
     steps:
       - name: Validate release inputs
         run: |
@@ -70,11 +70,9 @@ jobs:
           if [[ ! "$EXPECTED_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "expected_version must be a v-prefixed semver, got: $EXPECTED_VERSION" >&2; exit 1
           fi
-          for required in SSH_HOST SSH_USER HEALTH_URL; do
-            if [ -z "${!required:-}" ]; then
-              echo "production environment variable $required is not configured" >&2; exit 1
-            fi
-          done
+          if [ -z "$HEALTH_URL" ]; then
+            echo "production environment variable HEALTH_URL is not configured" >&2; exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -82,53 +80,43 @@ jobs:
           sparse-checkout: deploy
           sparse-checkout-cone-mode: true
 
-      - name: Install the deploy key
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify the digest's provenance
         env:
-          DEPLOY_KEY: ${{ secrets.PRODUCTION_DEPLOY_SSH_KEY }}
-          KNOWN_HOSTS: ${{ vars.PRODUCTION_SSH_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          umask 077
-          mkdir -p "$RUNNER_TEMP/deploy-ssh"
-          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/deploy-ssh/key"
-          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/deploy-ssh/known_hosts"
-          if [ ! -s "$RUNNER_TEMP/deploy-ssh/key" ] || [ ! -s "$RUNNER_TEMP/deploy-ssh/known_hosts" ]; then
-            echo "PRODUCTION_DEPLOY_SSH_KEY / PRODUCTION_SSH_KNOWN_HOSTS are not configured" >&2; exit 1
-          fi
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify "oci://$IMAGE_NAME@$DIGEST" --repo "$GITHUB_REPOSITORY"
 
-      - name: Stage the release version on the manager
-        run: |
-          set -euo pipefail
-          # The release script's ssh argv carries the digest alone (pinned by
-          # scripts/deploy-production-workflow.test.mjs), so the human-readable
-          # tag for the pre-migration snapshot filename travels in a
-          # digest-keyed file the script consumes and deletes. The digest in
-          # the filename means a stale file can never mislabel a later
-          # release; EXPECTED_VERSION was validated as a version above.
-          short="${DIGEST#sha256:}"; short="${short:0:12}"
-          printf '%s\n' "$EXPECTED_VERSION" | ssh -i "$RUNNER_TEMP/deploy-ssh/key" \
-            -o UserKnownHostsFile="$RUNNER_TEMP/deploy-ssh/known_hosts" \
-            -o StrictHostKeyChecking=yes \
-            -o BatchMode=yes \
-            -o ConnectTimeout=30 \
-            "$SSH_USER@$SSH_HOST" \
-            "cat > \"\$HOME/.openbooks-release-version-$short\""
+      - uses: fluxcd/flux2/action@76eca9b240fe19567fc363271728838a0984bac3 # v2.10.2
+        with:
+          version: 2.10.2
 
-      - name: Release the digest (migrate first, then swap both pins)
+      - name: Publish the release (bootstrap, web and worker share one digest)
         run: |
           set -euo pipefail
-          ssh -i "$RUNNER_TEMP/deploy-ssh/key" \
-            -o UserKnownHostsFile="$RUNNER_TEMP/deploy-ssh/known_hosts" \
-            -o StrictHostKeyChecking=yes \
-            -o BatchMode=yes \
-            -o ConnectTimeout=30 \
-            "$SSH_USER@$SSH_HOST" \
-            "bash -s -- '$DIGEST'" < deploy/swarm-release.sh
+          zero="sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          sed -i -e "s|newName: example.invalid/openbooks|newName: $IMAGE_NAME|" -e "s|digest: $zero|digest: $DIGEST|" \
+            deploy/ha/image/kustomization.yaml
+          for overlay in bootstrap runtime; do
+            rendered="$(kubectl kustomize "deploy/ha/$overlay")"
+            if grep -qE 'example\.invalid/openbooks|0{64}' <<< "$rendered"; then
+              echo "$overlay still carries the placeholder image" >&2; exit 1
+            fi
+            grep -qF "image: $IMAGE_NAME@$DIGEST" <<< "$rendered"
+          done
+          flux push artifact "oci://$IMAGE_NAME-deploy:${EXPECTED_VERSION#v}" \
+            --path=deploy/ha \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="$EXPECTED_VERSION@sha1:$GITHUB_SHA"
 
       - name: Wait for the new version to serve
         run: |
           set -euo pipefail
-          deadline=$(( $(date +%s) + 600 ))
+          deadline=$(( $(date +%s) + 2700 ))
           ready_samples=0
           worker_url="${HEALTH_URL%%\?*}?include=worker"
           while :; do
@@ -147,14 +135,10 @@ jobs:
               ready_samples=0
             fi
             if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "health did not report $EXPECTED_VERSION within 10 minutes (last: ${body:-<no response>})" >&2
-              echo "The release script left a backup under /home/$SSH_USER/openbooks-deploy-backup-<stamp>/ on the manager; restore composeFile.yml into Dokploy and redeploy to roll back." >&2
-              echo "When migrations applied, roll back with the verified pre-migration dump instead: the release log prints its pg_restore command (pre-<version>-<sha>-<stamp>.dump in the manager's database backup directory)." >&2
+              echo "health did not report $EXPECTED_VERSION within 45 minutes (last: ${body:-<no response>})" >&2
+              echo "If the bootstrap Job failed, the previous version keeps serving: see its logs and the pre-release dump it took in the cluster." >&2
+              echo "To go back, pin the previous version in the cluster repository; when migrations applied, restore the pre-release dump first." >&2
               exit 1
             fi
             sleep 15
           done
-
-      - name: Remove the deploy key
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
