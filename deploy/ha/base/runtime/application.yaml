@@ -39,7 +39,7 @@ spec:
         app.kubernetes.io/component: web
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 45
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -84,6 +84,11 @@ spec:
                 name: openbooks
             - secretRef:
                 name: openbooks-runtime
+          # Keep answering while the load balancer stops sending visitors to this copy.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           readinessProbe:
             httpGet:
               path: /api/v1/health?include=dependencies
