@@ -15,7 +15,7 @@
     "@openbooks/reports": "*",
     "exceljs": "^4.4.0",
     "saxes": "5.0.1",
-    "unzipper": "0.10.14"
+    "unzipper": "0.12.5"
   },
   "devDependencies": {
     "@types/node": "^24",

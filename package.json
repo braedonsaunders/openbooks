@@ -15,7 +15,7 @@
     "esbuild": "0.25.12",
     "eslint": "9.39.4",
     "eslint-config-next": "16.3.0",
-    "next": "16.4.3",
+    "next": "16.4.5",
     "prettier": "3.9.5",
     "typescript": "6.0.3"
   },
@@ -24,7 +24,8 @@
     "@ai-sdk/gateway": "3.0.150",
     "@ai-sdk/provider-utils": "4.0.39",
     "exceljs": {
-      "uuid": "11.1.1"
+      "uuid": "11.1.1",
+      "unzipper": "0.12.5"
     },
     "minimatch@3.1.5": {
       "brace-expansion": "1.1.21"
@@ -33,18 +34,20 @@
       "brace-expansion": "2.1.7"
     },
     "next": {
-      ".": "16.4.3",
+      ".": "16.4.5",
       "postcss": "8.5.26",
       "sharp": "0.35.5",
       "nanoid": "3.3.18"
     },
-    "hono": "4.13.11",
+    "hono": "4.13.28",
     "fast-uri": "3.1.9",
     "body-parser": "2.4.0",
     "ip-address": "10.7.5",
     "qs": "6.16.2",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "undici": "8.12.3",
+    "semver@7": "7.8.6",
+    "cross-spawn": "7.1.1",
     "@tailwindcss/typography": {
       "postcss-selector-parser": "7.1.6"
     }

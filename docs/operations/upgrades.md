@@ -60,45 +60,36 @@ multiple web/worker replicas. The order is:
 Database, Redis, S3, ingress, secret management, observability, and backup HA
 are external responsibilities in that example.
 
-## Swarm release from CI
+## Release from CI
 
-The reference swarm installation releases itself from a version tag. Pushing
+The reference Kubernetes installation releases itself from a version tag. Pushing
 `v<version>` runs `publish-container.yml`: the tagged commit must already have
 a green static `test` push run and a passing upgrade rehearsal (below).
 Release verification then bootstraps a clean database, proves the constrained
 runtime role, and executes database-backed checks for tenant isolation,
 ledger invariants, atomic posting, subledger tie-out, and order-read precision.
 Skipped or unregistered test files refuse the release. Both architectures are built and scanned, the merged image
-is attested, and then `deploy-production.yml` runs on the self-hosted runner
-that shares a network with the swarm manager. That job connects to the
-manager over ssh with a dedicated deploy key and executes
-`deploy/swarm-release.sh` for the attested digest: migrations apply first from
-the exact image being released, both service pins swap only if the migration
-chain succeeds, and the job stays red until the health endpoint reports the
-tagged version with sustained worker readiness. Manual edge publishes never deploy.
+is attested, and then `deploy-production.yml` publishes the release: one versioned
+artifact, `ghcr.io/<owner>/openbooks-deploy:<version>`, holding the files in
+`deploy/ha` with the attested digest filled in. The cluster pulls it with
+[Flux](https://fluxcd.io), so the workflow holds no cluster credentials. It applies
+`bootstrap` first and `runtime` only after the bootstrap Job succeeded; if the Job
+fails, the previous version keeps serving. The workflow stays red until the health
+endpoint reports the tagged version with sustained worker readiness. Manual edge
+publishes never deploy.
 
-The deploy job reads its settings from the `production` GitHub environment,
-whose deployment policy admits only `v*` tags:
+In the cluster this takes one `OCIRepository` following the version range you want,
+and two Flux `Kustomization`s, `bootstrap` (with `force: true`, because a Job cannot
+be changed) and `runtime` with `dependsOn: bootstrap`. Take a database dump in an init
+container of the bootstrap Job, so every release has a snapshot from just before its
+migrations.
 
-| setting | kind | value |
-| --- | --- | --- |
-| `PRODUCTION_DEPLOY_SSH_KEY` | secret | private half of a key authorized on the manager with `no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding` |
-| `PRODUCTION_SSH_KNOWN_HOSTS` | variable | the manager's host key line, so an unknown key aborts the release |
-| `PRODUCTION_SSH_HOST` / `PRODUCTION_SSH_USER` | variable | the manager and the account that can run `docker` with `sudo` |
-| `PRODUCTION_HEALTH_URL` | variable | the public `/api/v1/health` URL whose `version` must match the tag |
+The deploy job reads one setting from the `production` GitHub environment, whose
+deployment policy admits only `v*` tags: the variable `PRODUCTION_HEALTH_URL`, the
+public `/api/v1/health` URL whose `version` must match the tag.
 
-To re-deploy or roll back to an earlier attested digest, run
-`deploy-production.yml` manually from the release tag ref with the digest and
-the version the health endpoint should report. The release script leaves the
-previous Dokploy compose file and env under
-`/home/<user>/openbooks-deploy-backup-<stamp>/` on the manager, and — before
-any migration runs — a verified database snapshot
-`pre-<tag>-<sha>-<stamp>.dump` in the manager's database backup directory
-(`OPENBOOKS_DB_BACKUP_DIR`, newest `OPENBOOKS_DB_BACKUP_KEEP` dumps retained,
-default 5). Restoring that compose file into Dokploy and redeploying is the
-application-tier rollback when no migration changed the schema; when one did,
-restore the snapshot first (Rollback, below) — the release log prints the
-exact `pg_restore` command.
+To go back to an earlier release, pin its version in the `OCIRepository`. When a
+migration changed the schema, restore the pre-release dump first (Rollback, below).
 
 ## Release gate: upgrade rehearsal
 
@@ -273,20 +264,17 @@ or a `.sql` that is not one read-only statement each fail by name.
 
 ## Rollback
 
-Every production release snapshots the target database before migrating:
-`swarm-release.sh` writes `pg_dump -Fc` output to
-`pre-<tag>-<sha>-<stamp>.dump` in the manager's database backup directory,
-verifies the archive with `pg_restore --list`, and refuses the release when
-either step fails. To roll back a release whose migrations applied, restore
-that snapshot into the target database and redeploy the previous digest:
+Take a dump of the target database immediately before the bootstrap Job migrates
+it, check the archive with `pg_restore --list`, and refuse the release when either
+step fails. An init container of the Job is the natural place. To roll back a
+release whose migrations applied, restore that dump into the target database and
+pin the previous version:
 
 ```bash
-pg_restore --clean --if-exists --dbname="$OPENBOOKS_MIGRATION_DB_URL" < pre-<tag>-<sha>-<stamp>.dump
+pg_restore --clean --if-exists --dbname="$OPENBOOKS_MIGRATION_DB_URL" < pre-<version>.dump
 ```
 
-The release log prints this command with the concrete dump path. The newest
-`OPENBOOKS_DB_BACKUP_KEEP` snapshots (default 5) are retained; older ones are
-pruned, so a rollback past the retention window needs an older recovery set.
+Keep several. A rollback past the oldest one needs an older recovery set.
 
 If bootstrap did not change the schema, reverting the application digest may be
 possible after confirming compatibility. Once a migration has applied, recover
