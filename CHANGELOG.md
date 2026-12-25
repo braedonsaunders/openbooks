@@ -14,6 +14,8 @@ changes; each release documents required operator action.
 - Release to Kubernetes: a version tag publishes `openbooks-deploy:<version>`,
   the `deploy/ha` files with the attested digest, and the cluster applies it.
   The release workflow no longer connects to the server.
+- Update Next.js, unzipper, ws, parse5, cross-spawn, DOMPurify, semver, Hono and
+  fast-xml-parser to versions without published security advisories.
 - Upgrade to drizzle-orm 1.0.0-rc.5. Query parameters are no longer included
   in database error messages.
 
